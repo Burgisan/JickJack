@@ -98,8 +98,8 @@ async function pairAiWaitingPlayers(){
    const lowFunds=[first,second].filter(x=>Number(x.player.ws?.user?.bankroll||0)<150);
    if(lowFunds.length){
     for(const entry of lowFunds)leaveAiWaitingPlayer(entry,'You need at least 150 chips to enter the next match.');
-    const remaining=lowFunds.includes(first)?second:first;
-    aiNextRoundQueue.unshift(remaining);
+    const remaining=lowFunds.includes(first)?(lowFunds.includes(second)?null:second):first;
+    if(remaining)aiNextRoundQueue.unshift(remaining);
     continue;
    }
    const started=await startNextHumanRound(first.player,second.player,[first.room,second.room]);
