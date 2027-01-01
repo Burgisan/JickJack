@@ -121,7 +121,14 @@ function scheduleBotTurn(r){
   finally{r.actionBusy=false}
  },850);
 }
-function findRoom(ws){const r=ws.roomCode?rooms.get(ws.roomCode):null;return r&&r.players.some(p=>p.uid===String(ws.user.id))?r:null}
+function findRoom(ws){
+ const uid=String(ws.user?.id||'');
+ const current=ws.roomCode?rooms.get(ws.roomCode):null;
+ if(current&&current.players.some(p=>p.uid===uid))return current;
+ const recovered=[...rooms.values()].find(r=>r.players.some(p=>p.uid===uid));
+ if(recovered)ws.roomCode=recovered.code;
+ return recovered||null;
+}
 function attachRoom(ws){const r=[...rooms.values()].find(x=>x.players.some(p=>p.uid===String(ws.user.id)));if(!r)return;const p=r.players.find(x=>x.uid===String(ws.user.id));if(p.ws&&p.ws!==ws)p.ws.roomCode=null;p.ws=ws;p.name=ws.user.username;ws.roomCode=r.code;broadcast(r)}
 async function settle(r,winner,reason){
  if(r.phase==='settled'||r.settling)return;
@@ -216,7 +223,7 @@ async function leave(ws){
   send(ws,'leaving',{message:'Leaving table…'});
   return;
  }
- if(r.leaving)return;
+ if(r.leaving){send(ws,'leaving',{message:'Leaving table…'});return}
  r.leaving=true;
  const p=r.players.find(x=>x.uid===String(ws.user.id));
  if(!p){ws.roomCode=null;send(ws,'left');return;}
@@ -310,7 +317,7 @@ async function handle(ws,m){
   else{const entry={uid,name:ws.user.username,ws,cards:[],held:false};queue.push(entry);send(ws,'error',{message:'Searching for an opponent… AI opponent will join if nobody is available.'});entry.timer=setTimeout(async()=>{if(!queue.includes(entry))return;removeQueue(uid);if(ws.readyState!==WebSocket.OPEN||findRoom(ws))return;const bot={uid:'bot-'+crypto.randomBytes(8).toString('hex'),name:'Dealer AI',ws:null,bot:true,cards:[],held:false};await newRoom(entry,bot)},1200)}return
  }
  if(m.type==='action'){await action(ws,m);return}
- if(m.type==='leave'){if(ws.spectating){const watched=rooms.get(ws.spectating);if(watched?.watchers)watched.watchers=watched.watchers.filter(x=>x!==ws);ws.spectating=null;send(ws,'left');return}await leave(ws);ws.roomCode=null;return}
+ if(m.type==='leave'){if(ws.spectating){const watched=rooms.get(ws.spectating);if(watched?.watchers)watched.watchers=watched.watchers.filter(x=>x!==ws);ws.spectating=null;send(ws,'left');return}await leave(ws);return}
  if(m.type==='rematch'){const r=findRoom(ws);if(!r||r.phase!=='settled')return send(ws,'error',{message:'No finished duel to rematch.'});if(r.players.length!==2||r.players.some(p=>!p.bot&&(!p.ws||p.ws.readyState!==WebSocket.OPEN)))return send(ws,'error',{message:'Both players must still be connected.'});if(r.botTimer){clearTimeout(r.botTimer);r.botTimer=null;}r.result=null;r.phase='waiting';const ok=await startMatch(r,r.players[0],r.players[1]);if(!ok)r.phase='settled';return}
 }
 wss.on('connection',ws=>{ws.on('message',raw=>{let m;try{m=JSON.parse(raw.toString())}catch{return}handle(ws,m).catch(e=>{console.error(e);send(ws,'error',{message:'Server error. Please try again.'})})});ws.on('close',()=>{if(ws.spectating){const watched=rooms.get(ws.spectating);if(watched?.watchers)watched.watchers=watched.watchers.filter(x=>x!==ws);ws.spectating=null}if(!ws.user)return;removeQueue(String(ws.user.id));const r=findRoom(ws);if(r&&r.phase==='play'){const p=r.players.find(x=>x.uid===String(ws.user.id));if(p&&p.ws===ws)p.ws=null;}else if(r){r.players=r.players.filter(p=>p.uid!==String(ws.user.id));if(!r.players.length)rooms.delete(r.code);else broadcast(r)}})});
