@@ -1,0 +1,21 @@
+{
+  "name": "jickjack",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Competitive two-player 21 duel",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "prestart": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^4.21.2",
+    "pg": "^8.13.1",
+    "ws": "^8.18.0"
+  }
+}
