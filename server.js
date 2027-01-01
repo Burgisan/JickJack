@@ -14,7 +14,8 @@ app.get('/favicon.svg',(q,s)=>s.type('image/svg+xml').sendFile(path.join(__dirna
 app.get('/favicon.ico',(q,s)=>s.type('image/svg+xml').sendFile(path.join(__dirname,'favicon.svg')));
 app.get('/duel/config',(_q,s)=>s.json({name:'JickJack Duel',adMode:process.env.REWARDED_AD_PROVIDER?'verified-provider-required':'disabled-demo-only'}));
 const server=http.createServer(app),wss=new WebSocket.Server({server,path:'/duel/ws',maxPayload:8192});
-const rooms=new Map(),queue=[],pendingDemoRewards=new Map();
+const rooms=new Map(),queue=[],pendingDemoRewards=new Map(),aiNextRoundQueue=[];
+let aiPairingBusy=false;
 const {createShuffledShoe}=require('./shoe');
 const hash=s=>crypto.createHmac('sha256',SESSION_SECRET).update(s).digest('hex');
 const send=(ws,type,data={})=>{if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type,...data}))};
@@ -39,12 +40,96 @@ async function getUser(token){if(typeof token!=='string'||token.length!==64)retu
 async function adsFor(uid){const q=await pool.query("SELECT COUNT(*) n FROM duel_ad_rewards WHERE user_id=$1 AND created_at>NOW()-INTERVAL '24 hours'",[uid]);return{daily:5,left:Math.max(0,5-Number(q.rows[0].n)),chips:300}}
 function sendProfile(ws){send(ws,'profile',{profile:profile(ws.user)})}
 function publicRoom(r){
- return {code:r.code,phase:r.phase,pot:r.pot||0,currentUserId:r.turn,lastAction:r.lastAction||null,players:r.players.map(p=>({userId:p.uid,name:p.name,online:!!p.bot||!!p.ws,isBot:!!p.bot,cards:p.cards,total:total(p.cards),held:p.held})),result:r.result||null,lastEmote:r.lastEmote||null};
+ return {code:r.code,phase:r.phase,pot:r.pot||0,currentUserId:r.turn,lastAction:r.lastAction||null,aiFallback:!!r.aiFallback,players:(r.phase==='awaiting_human'?r.players.filter(p=>!p.bot):r.players).map(p=>({userId:p.uid,name:p.name,online:!!p.bot||!!p.ws,isBot:!!p.bot,cards:p.cards,total:total(p.cards),held:p.held})),result:r.result||null,lastEmote:r.lastEmote||null};
 }
 function broadcast(r){for(const p of r.players)send(p.ws,'room',{room:publicRoom(r)});for(const ws of (r.watchers||[]))send(ws,'room',{room:publicRoom(r),spectating:true})}
 function code(){return crypto.randomBytes(3).toString('hex').toUpperCase().slice(0,5)}
 function draw(r){if(!r.deck.length)r.deck=shuffled();return r.deck.pop()}
 function removeQueue(uid){for(let i=queue.length-1;i>=0;i--)if(queue[i].uid===uid){const [entry]=queue.splice(i,1);if(entry.timer)clearTimeout(entry.timer)}}
+function removeAiWaitingRoom(room){
+ if(!room)return;
+ if(room.aiTransitionTimer){clearTimeout(room.aiTransitionTimer);room.aiTransitionTimer=null;}
+ for(let i=aiNextRoundQueue.length-1;i>=0;i--)if(aiNextRoundQueue[i].room===room)aiNextRoundQueue.splice(i,1);
+}
+function takeAiWaitingPlayer(excludeUid){
+ for(let i=0;i<aiNextRoundQueue.length;){
+  const entry=aiNextRoundQueue[i],room=entry?.room,player=entry?.player;
+  const valid=room&&rooms.get(room.code)===room&&room.phase==='awaiting_human'&&player&&!player.bot&&player.ws?.readyState===WebSocket.OPEN;
+  if(!valid){aiNextRoundQueue.splice(i,1);if(room&&rooms.get(room.code)===room&&!room.players.some(p=>!p.bot&&p.ws?.readyState===WebSocket.OPEN))rooms.delete(room.code);continue;}
+  if(String(player.uid)===String(excludeUid)){i++;continue;}
+  return aiNextRoundQueue.splice(i,1)[0];
+ }
+ return null;
+}
+function leaveAiWaitingPlayer(entry,message){
+ if(!entry)return;
+ const room=entry.room,player=entry.player;
+ removeAiWaitingRoom(room);
+ if(room&&rooms.get(room.code)===room)rooms.delete(room.code);
+ if(player?.ws){
+  player.ws.roomCode=null;
+  send(player.ws,'error',{message});
+  send(player.ws,'left',{reason:message});
+ }
+}
+async function startNextHumanRound(a,b,oldRooms=[]){
+ let c;do{c=code()}while(rooms.has(c));
+ const room={code:c,players:[a,b],watchers:[],deck:[],turn:null,phase:'waiting',result:null,created:Date.now(),matchMode:'quickmatch',aiFallback:false};
+ rooms.set(c,room);
+ const started=await startMatch(room,a,b);
+ if(!started){rooms.delete(c);return false;}
+ for(const oldRoom of oldRooms){
+  if(!oldRoom||oldRoom===room)continue;
+  removeAiWaitingRoom(oldRoom);
+  if(oldRoom.botTimer)clearTimeout(oldRoom.botTimer);
+  rooms.delete(oldRoom.code);
+ }
+ return true;
+}
+async function pairAiWaitingPlayers(){
+ if(aiPairingBusy)return;
+ aiPairingBusy=true;
+ try{
+  while(true){
+   const first=takeAiWaitingPlayer();
+   if(!first)break;
+   const second=takeAiWaitingPlayer(first.player.uid);
+   if(!second){aiNextRoundQueue.unshift(first);break;}
+   const lowFunds=[first,second].filter(x=>Number(x.player.ws?.user?.bankroll||0)<150);
+   if(lowFunds.length){
+    for(const entry of lowFunds)leaveAiWaitingPlayer(entry,'You need at least 150 chips to enter the next match.');
+    const remaining=lowFunds.includes(first)?second:first;
+    aiNextRoundQueue.unshift(remaining);
+    continue;
+   }
+   const started=await startNextHumanRound(first.player,second.player,[first.room,second.room]);
+   if(!started){
+    aiNextRoundQueue.unshift(second,first);
+    break;
+   }
+  }
+ }catch(e){console.error('AI next-round pairing failed',e)}
+ finally{aiPairingBusy=false}
+}
+function scheduleAiNextRound(room){
+ if(!room?.aiFallback||room.aiTransitionScheduled)return;
+ room.aiTransitionScheduled=true;
+ room.aiTransitionTimer=setTimeout(async()=>{
+  room.aiTransitionTimer=null;
+  if(rooms.get(room.code)!==room||room.phase!=='settled')return;
+  const player=room.players.find(p=>!p.bot);
+  if(!player?.ws||player.ws.readyState!==WebSocket.OPEN){
+   rooms.delete(room.code);
+   return;
+  }
+  room.phase='awaiting_human';
+  room.turn=null;
+  room.lastAction={text:'Dealer AI left the table · waiting for a human opponent',at:Date.now()};
+  broadcast(room);
+  aiNextRoundQueue.push({room,player});
+  await pairAiWaitingPlayers();
+ },1800);
+}
 function userHasGameActivity(uid){
  const id=String(uid);
  return queue.some(entry=>String(entry.uid)===id)||[...rooms.values()].some(r=>r.players.some(p=>String(p.uid)===id)||(r.watchers||[]).some(w=>String(w.user?.id||'')===id));
@@ -86,11 +171,12 @@ async function startMatch(r,a,b){
   return false;
  }finally{db.release()}
 }
-async function newRoom(a,b){
+async function newRoom(a,b,options={}){
  let c;do{c=code()}while(rooms.has(c));
- const r={code:c,players:[a,b],watchers:[],deck:[],turn:null,phase:'waiting',result:null,created:Date.now()};
+ const r={code:c,players:[a,b],watchers:[],deck:[],turn:null,phase:'waiting',result:null,created:Date.now(),matchMode:options.matchMode||'standard',aiFallback:!!options.aiFallback};
  rooms.set(c,r);
- if(!(await startMatch(r,a,b)))rooms.delete(c);
+ if(!(await startMatch(r,a,b))){rooms.delete(c);return false}
+ return true;
 }
 function scheduleBotTurn(r){
  if(r.phase!=='play'||!r.players.some(p=>p.bot)||!r.players.some(p=>p.uid===r.turn&&p.bot))return;
@@ -153,6 +239,7 @@ async function settle(r,winner,reason){
   r.phase='settled';r.settling=false;broadcast(r);
   const rows=await leaderboard();
   for(const p of r.players)if(p.ws)send(p.ws,'leaderboard',{rows});
+  if(r.aiFallback)scheduleAiNextRound(r);
  }catch(e){
   try{await db.query('ROLLBACK')}catch{}
   r.phase='play';r.settling=false;
@@ -230,6 +317,7 @@ async function leave(ws){
  try{
   if(r.phase==='play')await settle(r,r.players.find(x=>x.uid!==p.uid).uid,p.name+' left the duel.');
   if(r.botTimer){clearTimeout(r.botTimer);r.botTimer=null;}
+  removeAiWaitingRoom(r);
   rooms.delete(r.code);
   for(const player of r.players){
    if(player.ws){player.ws.roomCode=null;send(player.ws,'left',{reason:player.uid===p.uid?'You left the table.':p.name+' left the table.'});}
@@ -312,13 +400,36 @@ async function handle(ws,m){
   if(findRoom(ws))return send(ws,'error',{message:'Leave your current room first.'});
   if(Number(ws.user.bankroll)<150)return send(ws,'error',{message:'You need at least 150 chips for the entry and opening cards.'});
   const old=queue.findIndex(x=>x.uid===uid);if(old>=0)return send(ws,'error',{message:'Already searching.'});
+  const p={uid,name:ws.user.username,ws,cards:[],held:false};
   const opponent=queue.find(x=>x.ws.readyState===WebSocket.OPEN&&String(x.uid)!==uid);
-  if(opponent){removeQueue(opponent.uid);const p={uid,name:ws.user.username,ws,cards:[],held:false};await newRoom(opponent,p)}
-  else{const entry={uid,name:ws.user.username,ws,cards:[],held:false};queue.push(entry);send(ws,'error',{message:'Searching for an opponent… AI opponent will join if nobody is available.'});entry.timer=setTimeout(async()=>{if(!queue.includes(entry))return;removeQueue(uid);if(ws.readyState!==WebSocket.OPEN||findRoom(ws))return;const bot={uid:'bot-'+crypto.randomBytes(8).toString('hex'),name:'Dealer AI',ws:null,bot:true,cards:[],held:false};await newRoom(entry,bot)},1200)}return
+  if(opponent){removeQueue(opponent.uid);await newRoom(opponent,p)}
+  else{
+   const waitingHuman=aiPairingBusy?null:takeAiWaitingPlayer(uid);
+   if(waitingHuman){
+    const started=await startNextHumanRound(waitingHuman.player,p,[waitingHuman.room]);
+    if(!started)aiNextRoundQueue.unshift(waitingHuman);
+    return;
+   }
+   const entry={...p};queue.push(entry);send(ws,'error',{message:'Searching for an opponent… AI opponent will join if nobody is available.'});
+   entry.timer=setTimeout(async()=>{
+    if(!queue.includes(entry))return;
+    removeQueue(uid);
+    if(ws.readyState!==WebSocket.OPEN||findRoom(ws))return;
+    const queuedHuman=aiPairingBusy?null:takeAiWaitingPlayer(uid);
+    if(queuedHuman){
+     const started=await startNextHumanRound(queuedHuman.player,entry,[queuedHuman.room]);
+     if(!started)aiNextRoundQueue.unshift(queuedHuman);
+     return;
+    }
+    const bot={uid:'bot-'+crypto.randomBytes(8).toString('hex'),name:'Dealer AI',ws:null,bot:true,cards:[],held:false};
+    await newRoom(entry,bot,{matchMode:'quickmatch',aiFallback:true});
+   },1200);
+  }
+  return
  }
  if(m.type==='action'){await action(ws,m);return}
  if(m.type==='leave'){if(ws.spectating){const watched=rooms.get(ws.spectating);if(watched?.watchers)watched.watchers=watched.watchers.filter(x=>x!==ws);ws.spectating=null;send(ws,'left');return}await leave(ws);return}
  if(m.type==='rematch'){const r=findRoom(ws);if(!r||r.phase!=='settled')return send(ws,'error',{message:'No finished duel to rematch.'});if(r.players.length!==2||r.players.some(p=>!p.bot&&(!p.ws||p.ws.readyState!==WebSocket.OPEN)))return send(ws,'error',{message:'Both players must still be connected.'});if(r.botTimer){clearTimeout(r.botTimer);r.botTimer=null;}r.result=null;r.phase='waiting';const ok=await startMatch(r,r.players[0],r.players[1]);if(!ok)r.phase='settled';return}
 }
-wss.on('connection',ws=>{ws.on('message',raw=>{let m;try{m=JSON.parse(raw.toString())}catch{return}handle(ws,m).catch(e=>{console.error(e);send(ws,'error',{message:'Server error. Please try again.'})})});ws.on('close',()=>{if(ws.spectating){const watched=rooms.get(ws.spectating);if(watched?.watchers)watched.watchers=watched.watchers.filter(x=>x!==ws);ws.spectating=null}if(!ws.user)return;removeQueue(String(ws.user.id));const r=findRoom(ws);if(r&&r.phase==='play'){const p=r.players.find(x=>x.uid===String(ws.user.id));if(p&&p.ws===ws)p.ws=null;}else if(r){r.players=r.players.filter(p=>p.uid!==String(ws.user.id));if(!r.players.length)rooms.delete(r.code);else broadcast(r)}})});
+wss.on('connection',ws=>{ws.on('message',raw=>{let m;try{m=JSON.parse(raw.toString())}catch{return}handle(ws,m).catch(e=>{console.error(e);send(ws,'error',{message:'Server error. Please try again.'})})});ws.on('close',()=>{if(ws.spectating){const watched=rooms.get(ws.spectating);if(watched?.watchers)watched.watchers=watched.watchers.filter(x=>x!==ws);ws.spectating=null}if(!ws.user)return;removeQueue(String(ws.user.id));const r=findRoom(ws);if(r&&r.phase==='play'){const p=r.players.find(x=>x.uid===String(ws.user.id));if(p&&p.ws===ws)p.ws=null;}else if(r){if(r.aiFallback){removeAiWaitingRoom(r);rooms.delete(r.code)}else{r.players=r.players.filter(p=>p.uid!==String(ws.user.id));if(!r.players.length)rooms.delete(r.code);else broadcast(r)}}})});
 init().then(()=>server.listen(PORT,()=>console.log('JickJack Duel listening on '+PORT))).catch(e=>{console.error('Database initialization failed',e);process.exit(1)});
