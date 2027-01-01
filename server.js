@@ -122,6 +122,13 @@ function scheduleAiNextRound(room){
    rooms.delete(room.code);
    return;
   }
+  if(Number(player.ws.user?.bankroll||0)<150){
+   rooms.delete(room.code);
+   player.ws.roomCode=null;
+   send(player.ws,'error',{message:'You need at least 150 chips to enter the next match.'});
+   send(player.ws,'left',{reason:'Not enough chips for the next match.'});
+   return;
+  }
   room.phase='awaiting_human';
   room.turn=null;
   room.lastAction={text:'Dealer AI left the table · waiting for a human opponent',at:Date.now()};

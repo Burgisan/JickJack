@@ -106,7 +106,7 @@ function renderRoom(){
  $('tableStatus').innerHTML='<span class="dot"></span>'+escapeHtml(r.phase.toUpperCase());
  if(!me&& !spectating)return;
  const player=(p,right)=>'<div class="player '+(right?'right':'')+'"><div class="playername">'+escapeHtml(p.name)+(p.userId===profile?.id?' · YOU':'')+'</div><div class="playerstatus">'+(p.isBot?'AI · BASIC STRATEGY':(p.online?'CONNECTED':'RECONNECTING'))+(p.userId===r.currentUserId?' · YOUR MOVE':'')+'</div><div class="scoreline"><span class="score '+(p.total>21?'over':'')+'">'+p.total+'</span><span class="target">/ 21</span></div><div class="cardrow">'+p.cards.map(cardHTML).join('')+'</div></div>';
- const waiting=r.players.length<2||r.phase==='waiting';
+ const waiting=(r.players.length<2||r.phase==='waiting')&&r.phase!=='awaiting_human';
  let body='<div class="versus">'+player(me,false)+'<div class="vs">VS</div>'+(opp?player(opp,true):'<div class="player right"><div class="playername">Waiting for opponent</div><div class="playerstatus">ROOM '+r.code+'</div><div class="scoreline"><span class="score">—</span></div><div class="cardrow"></div></div>')+'</div>';
  let title='',sub='',controls='';
  if(spectating){title='Spectating live duel';sub='You are watching — no cards or chips can be played.';controls='<button class="btn table-exit" id="leaveBtn">Leave spectator view</button>'}
